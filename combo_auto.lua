@@ -23,7 +23,7 @@
   Stop: _G.ComboAutoRunId = "stop"
 ]]
 
-local VERSION = "v5"
+local VERSION = "v6"
 local G = (type(getgenv) == "function" and getgenv()) or _G
 local RUN_ID = tostring(type(tick) == "function" and tick() or 0) .. "-" .. tostring(math.random(1, 1e9))
 G.ComboAutoRunId = RUN_ID
@@ -214,14 +214,14 @@ end
 -- main loop
 -------------------------------------------------------------------------------
 log("started combo auto", VERSION, "keypress:", type(keypress), "firstDelay", FIRST_DELAY, "between", BETWEEN)
-print("[ComboAuto] v5 running (stop: _G.ComboAutoRunId = \"stop\")")
+print("[ComboAuto] v6 running (stop: _G.ComboAutoRunId = \"stop\")")
 
 local t0 = clock()
 local cur, curAddr = nil, nil
 local seenAt, nextIdx, nextAt, lastPress = 0, 1, 0, nil
 local lastSeq = ""
 local handled = {}            -- RitualGui addresses already answered
-local prevSeq, prevAt, prevDone = nil, -1e9, false
+local prevSeq, prevAt, prevDone, prevGui = nil, -1e9, false, nil
 local DUP_WINDOW = 1.5
 local lastFlush = 0
 
@@ -237,11 +237,13 @@ while stillCurrent() do
         local a = addr(gui)
         local p = parts(gui)
         local seq = seqOf(p)
-        -- v5: the game sometimes puts up a second RitualGui ~0.2 s into the
-        -- same prompt (same keys). Pressing those again sent 2 extra keys, so a
-        -- copy with the same keys within DUP_WINDOW of a fully answered prompt,
-        -- or one we've already handled, is watched but not pressed.
-        local sameAsLast = prevSeq == seq and t - prevAt < DUP_WINDOW
+        -- The game sometimes puts up a second RitualGui ~0.2 s into the same
+        -- prompt, WHILE the first is still up (v4 pressed it again: 2 extra
+        -- keys). v5 skipped anything within 1.5 s, which also skipped real
+        -- prompts that came 0.5 s after the last one closed. v6: it's only a
+        -- copy if the previous prompt's RitualGui is still there.
+        local prevAlive = prevGui ~= nil and get(prevGui, "Parent") ~= nil
+        local sameAsLast = prevSeq == seq and prevAlive and t - prevAt < DUP_WINDOW
         local dup = handled[a] or (sameAsLast and prevDone)
         local resume = (not dup) and sameAsLast and nextIdx > 1 and nextIdx < 99
         cur, curAddr = gui, a
@@ -259,7 +261,7 @@ while stillCurrent() do
             seenAt, nextAt, lastPress = t, t + FIRST_DELAY, nil
             nextIdx = 1
             handled[a] = true
-            prevSeq, prevAt, prevDone = seq, t, false
+            prevSeq, prevAt, prevDone, prevGui = seq, t, false, gui
             log(string.format("%.3f PROMPT keys=%s fill=%s", rel, seq, tostring(fillOf(p))))
         end
         -- what's inside, once per prompt (for the next fix if keys are empty)
