@@ -1,30 +1,29 @@
 --[[
-  Key-prompt auto presser (Matcha, external / no hooks)
+  Ritual key prompt auto presser v3 (Matcha, external / no hooks)
 
-  When the key prompt panel appears (the small vertical box listing keys such
-  as X, Z, C with a draining bar on its left), it presses the keys in order,
-  top to bottom, waiting for the game to take each key before pressing the
-  next. The bar is only a time limit (every correct key refills it), so the
-  safest timing is "as soon as the key is shown".
+  From your recordings, the key prompt is:
+    PlayerGui ... RitualGui (BillboardGui)
+      Panel (CanvasGroup) > Body
+        Fill            the draining time bar
+        Keys > Key1, Key2, ...  each with Glyph (TextLabel, the letter)
+  It only lives ~1.5 s, so this script looks for RitualGui EVERY frame (a
+  cheap lookup once it knows where RitualGui gets parented) and presses the
+  Glyph letters in order Key1, Key2, ... as soon as each key exists.
 
-  How it finds the panel: a group of labels whose text is a single letter
-  that APPEARS on screen while the script is running. Letter labels already
-  on screen when the script starts (key hints and the like) are ignored until
-  they disappear and come back. Once a panel has taken a key, the script
-  remembers which ScreenGui it lives in (combo_auto_root.txt) and from then on
-  only watches that one, so it reacts within a frame.
+  Every press is logged together with how the key looked before and after
+  (tile / glyph / flash transparency and colour), so the next log shows
+  exactly how the game marks a key as done.
 
   Settings (optional, set before running):
-    _G.ComboAuto = { firstDelay = 0.15, between = 0.05, retry = 0.45 }
-      firstDelay: wait after the panel appears before the first key (it fades in)
-      between:    wait after the game takes a key before pressing the next
-      retry:      press the same key again if the game hasn't taken it by then
+    _G.ComboAuto = { firstDelay = 0.08, between = 0.10 }
+      firstDelay: wait after the prompt appears before the first key
+      between:    wait between keys
 
   Log:  <matcha workspace>/combo_auto_log.txt
   Stop: _G.ComboAutoRunId = "stop"
 ]]
 
-local VERSION = "v2"
+local VERSION = "v3"
 local G = (type(getgenv) == "function" and getgenv()) or _G
 local RUN_ID = tostring(type(tick) == "function" and tick() or 0) .. "-" .. tostring(math.random(1, 1e9))
 G.ComboAutoRunId = RUN_ID
@@ -32,13 +31,11 @@ _G.ComboAutoRunId = RUN_ID
 local function stillCurrent() return G.ComboAutoRunId == RUN_ID and _G.ComboAutoRunId == RUN_ID end
 
 local cfg = (type(_G.ComboAuto) == "table" and _G.ComboAuto) or {}
-local FIRST_DELAY = tonumber(cfg.firstDelay) or 0.15
-local BETWEEN = tonumber(cfg.between) or 0.05
-local RETRY = tonumber(cfg.retry) or 0.45
-local MAX_RETRIES = 2
-local HOLD = 0.03             -- how long each key is held down
-local SCAN_CHUNK = 400        -- objects per loop for the slow whole-HUD search
-local ROOT_FILE = "combo_auto_root.txt"
+local FIRST_DELAY = tonumber(cfg.firstDelay) or 0.08
+local BETWEEN = tonumber(cfg.between) or 0.10
+local HOLD = 0.03
+local GUI_NAME = "RitualGui"
+local SCAN_CHUNK = 500
 
 -------------------------------------------------------------------------------
 -- log
@@ -70,91 +67,36 @@ end
 local clock = (type(tick) == "function" and tick) or os.clock
 local wait_ = (task and task.wait) or wait
 local function get(obj, prop)
+    if obj == nil then return nil end
     local ok, v = pcall(function() return obj[prop] end)
     if ok then return v end
     return nil
 end
-local function xy(v)
-    if v == nil then return nil end
-    local x, y = get(v, "X"), get(v, "Y")
-    if type(x) == "number" and type(y) == "number" then return x, y end
-    return nil
+local function child(obj, name)
+    if not obj then return nil end
+    local ok, c = pcall(function() return obj:FindFirstChild(name) end)
+    return ok and c or nil
+end
+local function kids(obj)
+    local ok, l = pcall(function() return obj:GetChildren() end)
+    return ok and type(l) == "table" and l or {}
 end
 local function desc(obj)
     local ok, l = pcall(function() return obj:GetDescendants() end)
     return ok and type(l) == "table" and l or {}
 end
-local function fullName(obj)
-    local ok, n = pcall(function() return obj:GetFullName() end)
-    return ok and n or tostring(get(obj, "Name"))
-end
 local function addr(obj) return tostring(get(obj, "Address") or obj) end
+local function num(v) return type(v) == "number" and string.format("%.2f", v) or "-" end
+local function col(c)
+    if c == nil then return "-" end
+    local r, g, b = get(c, "R"), get(c, "G"), get(c, "B")
+    if type(r) ~= "number" then return "-" end
+    return string.format("%d/%d/%d", r * 255, g * 255, b * 255)
+end
 
 local LP = game:GetService("Players").LocalPlayer
 local function playerGui() return LP and LP:FindFirstChild("PlayerGui") end
 
-local function letterOf(o)
-    local cls = get(o, "ClassName")
-    if cls ~= "TextLabel" and cls ~= "TextButton" then return nil end
-    local t = get(o, "Text")
-    if type(t) ~= "string" then return nil end
-    local l = t:match("^%s*(%a)%s*$")
-    return l and l:upper() or nil
-end
-
--- shown on screen? Visible can read as nil in Matcha, so only "false" hides;
--- also hidden when (nearly) fully transparent, faded out by a CanvasGroup,
--- or zero-sized. Checks the label and up to 4 ancestors.
-local function shown(o)
-    local cur = o
-    for i = 0, 4 do
-        if not cur then break end
-        local cls = get(cur, "ClassName")
-        if cls == "ScreenGui" then
-            if get(cur, "Enabled") == false then return false end
-            break
-        end
-        if get(cur, "Visible") == false then return false end
-        local gt = get(cur, "GroupTransparency")
-        if type(gt) == "number" and gt > 0.9 then return false end
-        if i == 0 then
-            local tt = get(cur, "TextTransparency")
-            if type(tt) == "number" and tt > 0.9 then return false end
-            local w, h = xy(get(cur, "AbsoluteSize"))
-            if w and (w < 1 or h < 1) then return false end
-        end
-        cur = get(cur, "Parent")
-    end
-    return true
-end
-
--- the panel a letter belongs to: up to 3 levels above it, never the whole HUD
-local function panelOf(label)
-    local best = get(label, "Parent") or label
-    local cur = best
-    for _ = 1, 2 do
-        local up = get(cur, "Parent")
-        if not up then break end
-        local cls = get(up, "ClassName")
-        if cls == "ScreenGui" or cls == "PlayerGui" then break end
-        if #desc(up) > 120 then break end
-        best, cur = up, up
-    end
-    return best
-end
-local function screenGuiOf(o)
-    local cur = o
-    for _ = 1, 30 do
-        if not cur then return nil end
-        if get(cur, "ClassName") == "ScreenGui" then return cur end
-        cur = get(cur, "Parent")
-    end
-    return nil
-end
-
--------------------------------------------------------------------------------
--- keys
--------------------------------------------------------------------------------
 local function robloxFocused()
     if type(isrbxactive) == "function" then
         local ok, v = pcall(isrbxactive)
@@ -172,191 +114,132 @@ local function press(letter)
 end
 
 -------------------------------------------------------------------------------
--- finding letter labels
+-- the prompt
 -------------------------------------------------------------------------------
--- learned root (fast): the ScreenGui the panel lives in
-local root, rootName = nil, nil
-if type(readfile) == "function" then
-    local ok, s = pcall(readfile, ROOT_FILE)
-    if ok and type(s) == "string" and #s > 0 then rootName = s:gsub("%s+$", "") end
-end
-local function findRoot()
-    if not rootName then return nil end
+-- where RitualGui gets parented: PlayerGui first; otherwise found by a slow
+-- background walk of PlayerGui, after which its parent is checked every frame
+local homes = {}
+do
     local pg = playerGui()
-    return pg and pg:FindFirstChild(rootName)
+    if pg then homes[1] = pg end
 end
-
--- slow path: chunked walk of all of PlayerGui
-local scanList, scanPos, scanFound = nil, 1, {}
-local function slowScan()
+local scanList, scanPos = nil, 1
+local function slowFind()
     if not scanList then
         local pg = playerGui()
         scanList = pg and desc(pg) or {}
-        scanPos, scanFound = 1, {}
+        scanPos = 1
     end
     local stop = math.min(#scanList, scanPos + SCAN_CHUNK - 1)
     for i = scanPos, stop do
         local o = scanList[i]
-        if letterOf(o) then scanFound[#scanFound + 1] = o end
+        if get(o, "Name") == GUI_NAME then
+            local p = get(o, "Parent")
+            if p then
+                local known = false
+                for _, h in ipairs(homes) do if addr(h) == addr(p) then known = true end end
+                if not known then
+                    homes[#homes + 1] = p
+                    log("RitualGui found under", tostring(get(p, "Name")), "- now checked every frame")
+                end
+                scanList = nil
+                return o
+            end
+        end
     end
     scanPos = stop + 1
-    if scanPos > #scanList then
-        local f = scanFound
-        scanList = nil
-        return f
+    if scanPos > #scanList then scanList = nil end
+    return nil
+end
+
+local function findGui()
+    for _, h in ipairs(homes) do
+        local g = child(h, GUI_NAME)
+        if g then return g end
     end
     return nil
 end
 
--- known letter labels (address -> object), refreshed by the scans
-local known = {}
-local function absorb(list)
-    local fresh = {}
-    for _, o in ipairs(list) do fresh[addr(o)] = o end
-    known = fresh
+-- Key1, Key2, ... in order, each { obj, glyph, letter }
+local function readKeys(gui)
+    local keys = child(child(child(gui, "Panel"), "Body"), "Keys")
+    if not keys then return {} end
+    local out = {}
+    for _, k in ipairs(kids(keys)) do
+        local n = tonumber(tostring(get(k, "Name")):match("^Key(%d+)$"))
+        if n then
+            local glyph = child(k, "Glyph")
+            local t = glyph and get(glyph, "Text")
+            local letter = type(t) == "string" and t:match("^%s*(%a)%s*$")
+            out[n] = { obj = k, glyph = glyph, letter = letter and letter:upper() or nil }
+        end
+    end
+    return out
 end
 
--- group the visible letters by panel, each sorted top to bottom
-local function visibleGroups()
-    local groups = {}
-    for a, o in pairs(known) do
-        if get(o, "Parent") == nil or not screenGuiOf(o) then
-            -- destroyed, or its box was removed from the HUD
-            known[a] = nil
-        else
-            local l = letterOf(o)
-            if l and shown(o) then
-                local x, y = xy(get(o, "AbsolutePosition"))
-                if x then
-                    local p = panelOf(o)
-                    local pa = addr(p)
-                    local g = groups[pa]
-                    if not g then g = { panel = p, keys = {} }; groups[pa] = g end
-                    g.keys[#g.keys + 1] = { obj = o, addr = a, letter = l, x = x, y = y }
-                end
-            end
-        end
-    end
-    -- the game also spells words out one letter per label ("PRESS ANY KEY",
-    -- "CLICK TO CHOOSE"): those rows are horizontal. The key prompt is a
-    -- vertical column, so drop groups whose letters sit on one row or that
-    -- are too long to be a prompt.
-    for pa, g in pairs(groups) do
-        local minY, maxY = math.huge, -math.huge
-        for _, k in ipairs(g.keys) do
-            if k.y < minY then minY = k.y end
-            if k.y > maxY then maxY = k.y end
-        end
-        if #g.keys > 8 or (#g.keys >= 2 and maxY - minY < 8) then groups[pa] = nil end
-    end
-    for _, g in pairs(groups) do
-        table.sort(g.keys, function(p, q)
-            if math.abs(p.y - q.y) > 4 then return p.y < q.y end
-            return p.x < q.x
-        end)
-        local s = {}
-        for i, k in ipairs(g.keys) do s[i] = k.letter end
-        g.seq = table.concat(s)
-    end
-    return groups
+local function keyLook(k)
+    if not k then return "none" end
+    local tile, flash = child(k.obj, "Tile"), child(k.obj, "Flash")
+    return string.format("tile=%s/%s glyph=%s/%s flash=%s",
+        num(get(tile, "BackgroundTransparency")), col(get(tile, "BackgroundColor3")),
+        num(get(k.glyph, "TextTransparency")), col(get(k.glyph, "TextColor3")),
+        num(get(flash, "BackgroundTransparency")))
+end
+local function fillOf(gui)
+    local fill = child(child(child(gui, "Panel"), "Body"), "Fill")
+    local s = fill and get(fill, "AbsoluteSize")
+    local h = s and get(s, "Y")
+    return type(h) == "number" and math.floor(h) or "-"
 end
 
 -------------------------------------------------------------------------------
 -- main loop
 -------------------------------------------------------------------------------
-log("started combo auto", VERSION, "keypress:", type(keypress), "learned root:", tostring(rootName),
-    "firstDelay", FIRST_DELAY, "between", BETWEEN, "retry", RETRY)
-print("[ComboAuto] running (stop: _G.ComboAutoRunId = \"stop\")")
+log("started combo auto", VERSION, "keypress:", type(keypress), "firstDelay", FIRST_DELAY, "between", BETWEEN)
+print("[ComboAuto] v3 running (stop: _G.ComboAutoRunId = \"stop\")")
 
 local t0 = clock()
-local state = {}          -- [panel address] = { static, armedAt, ... }
-local firstScanDone = false
-local firstPass = true    -- letters visible on the first pass are static hints
+local cur, curAddr = nil, nil
+local seenAt, nextIdx, nextAt, lastPress = 0, 1, 0, nil
 local lastFlush = 0
 
 while stillCurrent() do
     local t = clock()
+    local rel = t - t0
     if t - lastFlush > 1 then lastFlush = t; flush() end
 
-    -- refresh the label list: learned root every loop, else the slow walk
-    if not root or get(root, "Parent") == nil then root = findRoot() end
-    if root then
-        local list = {}
-        for _, o in ipairs(desc(root)) do
-            if letterOf(o) then list[#list + 1] = o end
-        end
-        absorb(list)
-        firstScanDone = true
-    else
-        local f = slowScan()
-        if f then absorb(f); firstScanDone = true end
+    local gui = findGui()
+    if not gui then slowFind() end
+
+    if gui and addr(gui) ~= curAddr then
+        cur, curAddr = gui, addr(gui)
+        seenAt, nextIdx, nextAt, lastPress = t, 1, t + FIRST_DELAY, nil
+        local ks = readKeys(gui)
+        local seq = {}
+        for i = 1, #ks do seq[i] = ks[i].letter or "?" end
+        log(string.format("%.3f PROMPT keys=%s fill=%s", rel, table.concat(seq), tostring(fillOf(gui))))
+    elseif not gui and cur then
+        log(string.format("%.3f prompt closed after %.2f s, %d keys pressed", rel, t - seenAt, nextIdx - 1))
+        cur, curAddr = nil, nil
     end
 
-    if firstScanDone then
-        local groups = visibleGroups()
-        -- panels that disappeared
-        for pa, st in pairs(state) do
-            if not groups[pa] then
-                if st.armedAt and st.pressed > 0 then
-                    log(string.format("%.3f panel closed after %d keys (%s)", t - t0, st.pressed, st.done))
-                end
-                state[pa] = nil
-            end
+    if cur then
+        local ks = readKeys(cur)
+        -- how did the last pressed key change? (logged once, ~80 ms later)
+        if lastPress and t - lastPress.t > 0.08 and not lastPress.after then
+            lastPress.after = true
+            log(string.format("%.3f   after %s: %s | fill=%s", rel, lastPress.letter, keyLook(ks[lastPress.i]),
+                tostring(fillOf(cur))))
         end
-        local isFirst = firstPass
-        for pa, g in pairs(groups) do
-            local st = state[pa]
-            if not st then
-                -- first time we see this panel visible
-                st = { pressed = 0, done = "", tries = 0 }
-                state[pa] = st
-                if firstPass and not rootName then
-                    -- already on screen at start: a static hint, not a prompt
-                    st.static = true
-                    log(string.format("%.3f ignoring letters already on screen: %s in %s", t - t0, g.seq,
-                        fullName(g.panel)))
-                else
-                    st.armedAt = t
-                    log(string.format("%.3f PANEL %s keys=%s", t - t0, fullName(g.panel), g.seq))
-                end
-            end
-            if st.armedAt and t - st.armedAt >= FIRST_DELAY and robloxFocused() then
-                local top = g.keys[1]
-                local sig = top.addr .. top.letter .. #g.keys
-                local changed = st.lastSig ~= nil and st.lastSig ~= sig
-                if changed then
-                    -- the game took the previous key
-                    log(string.format("%.3f   took %s after %.0f ms; now %s", t - t0, st.lastLetter,
-                        (t - st.pressAt) * 1000, g.seq))
-                    st.done = st.done .. st.lastLetter
-                    st.lastSig, st.tries = nil, 0
-                    st.nextAt = t + BETWEEN
-                    if not root then
-                        local sg = screenGuiOf(g.panel)
-                        if sg then
-                            root, rootName = sg, tostring(get(sg, "Name"))
-                            if type(writefile) == "function" then pcall(writefile, ROOT_FILE, rootName) end
-                            log("learned panel ScreenGui:", rootName)
-                        end
-                    end
-                end
-                local due = (st.lastSig == nil and t >= (st.nextAt or 0))
-                    or (st.lastSig == sig and t - st.pressAt >= RETRY and st.tries < MAX_RETRIES)
-                if due then
-                    if st.lastSig == sig then
-                        st.tries = st.tries + 1
-                        log(string.format("%.3f   %s not taken after %.0f ms, pressing again", t - t0, top.letter,
-                            (t - st.pressAt) * 1000))
-                    end
-                    st.lastSig, st.lastLetter, st.pressAt = sig, top.letter, t
-                    st.pressed = st.pressed + 1
-                    log(string.format("%.3f   press %s (%.0f ms after panel)", t - t0, top.letter,
-                        (t - st.armedAt) * 1000))
-                    press(top.letter)
-                end
-            end
+        local k = ks[nextIdx]
+        if k and k.letter and t >= nextAt and robloxFocused() then
+            log(string.format("%.3f   press Key%d %s (%.0f ms after prompt) before: %s | fill=%s", rel, nextIdx,
+                k.letter, (t - seenAt) * 1000, keyLook(k), tostring(fillOf(cur))))
+            press(k.letter)
+            lastPress = { i = nextIdx, letter = k.letter, t = t }
+            nextIdx = nextIdx + 1
+            nextAt = t + BETWEEN
         end
-        if isFirst then firstPass = false end
     end
 
     wait_()
