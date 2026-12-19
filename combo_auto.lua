@@ -15,15 +15,16 @@
   exactly how the game marks a key as done.
 
   Settings (optional, set before running):
-    _G.ComboAuto = { firstDelay = 0.08, between = 0.10 }
+    _G.ComboAuto = { firstDelay = 0.08, between = 0.10, retry = 0.55 }
       firstDelay: wait after the prompt appears before the first key
       between:    wait between keys
+      retry:      press a key again if it's still on the panel this long after
 
   Log:  <matcha workspace>/combo_auto_log.txt
   Stop: _G.ComboAutoRunId = "stop"
 ]]
 
-local VERSION = "v6"
+local VERSION = "v7"
 local G = (type(getgenv) == "function" and getgenv()) or _G
 local RUN_ID = tostring(type(tick) == "function" and tick() or 0) .. "-" .. tostring(math.random(1, 1e9))
 G.ComboAutoRunId = RUN_ID
@@ -214,7 +215,7 @@ end
 -- main loop
 -------------------------------------------------------------------------------
 log("started combo auto", VERSION, "keypress:", type(keypress), "firstDelay", FIRST_DELAY, "between", BETWEEN)
-print("[ComboAuto] v6 running (stop: _G.ComboAutoRunId = \"stop\")")
+print("[ComboAuto] v7 running (stop: _G.ComboAutoRunId = \"stop\")")
 
 local t0 = clock()
 local cur, curAddr = nil, nil
@@ -223,6 +224,9 @@ local lastSeq = ""
 local handled = {}            -- RitualGui addresses already answered
 local prevSeq, prevAt, prevDone, prevGui = nil, -1e9, false, nil
 local DUP_WINDOW = 1.5
+local pressedAt, tries = {}, {}   -- per key index of the current prompt
+local RETRY = tonumber(cfg.retry) or 0.55
+local MAX_RETRIES = 2
 local lastFlush = 0
 
 while stillCurrent() do
@@ -259,6 +263,7 @@ while stillCurrent() do
                 t - prevAt))
         else
             seenAt, nextAt, lastPress = t, t + FIRST_DELAY, nil
+            pressedAt, tries = {}, {}
             nextIdx = 1
             handled[a] = true
             prevSeq, prevAt, prevDone, prevGui = seq, t, false, gui
@@ -292,12 +297,31 @@ while stillCurrent() do
             log(string.format("%.3f   after %s: %s | fill=%s", rel, lastPress.letter, keyLook(ks[lastPress.i]),
                 tostring(fillOf(p))))
         end
+        -- v7: a key the game didn't take. A taken key disappears from the
+        -- panel ~0.25-0.33 s after its press; in the v6 log a Z press was
+        -- dropped and Z sat there until the bar ran out (prompt failed). So a
+        -- pressed key still there after RETRY gets pressed again (max 2 more).
+        for j = 1, nextIdx - 1 do
+            local kj = ks[j]
+            if kj and kj.letter and pressedAt[j] then
+                if t - pressedAt[j] >= RETRY and (tries[j] or 0) < MAX_RETRIES and robloxFocused() then
+                    tries[j] = (tries[j] or 0) + 1
+                    log(string.format("%.3f   Key%d %s still there %.0f ms after its press, pressing again (retry %d) | fill=%s",
+                        rel, j, kj.letter, (t - pressedAt[j]) * 1000, tries[j], tostring(fillOf(p))))
+                    press(kj.letter)
+                    pressedAt[j] = t
+                    nextAt = math.max(nextAt, t + BETWEEN)
+                end
+                break   -- only the first key still waiting
+            end
+        end
         local k = ks[nextIdx]
         if k and k.letter and t >= nextAt and robloxFocused() then
             log(string.format("%.3f   press Key%d %s (%.0f ms after prompt) before: %s | fill=%s", rel, nextIdx,
                 k.letter, (t - seenAt) * 1000, keyLook(k), tostring(fillOf(p))))
             press(k.letter)
             lastPress = { i = nextIdx, letter = k.letter, t = t }
+            pressedAt[nextIdx] = t
             nextIdx = nextIdx + 1
             nextAt = t + BETWEEN
             if not ks[nextIdx] then prevDone = true end
