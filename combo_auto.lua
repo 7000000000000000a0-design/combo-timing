@@ -23,7 +23,7 @@
   Stop: _G.ComboAutoRunId = "stop"
 ]]
 
-local VERSION = "v4"
+local VERSION = "v5"
 local G = (type(getgenv) == "function" and getgenv()) or _G
 local RUN_ID = tostring(type(tick) == "function" and tick() or 0) .. "-" .. tostring(math.random(1, 1e9))
 G.ComboAutoRunId = RUN_ID
@@ -214,12 +214,15 @@ end
 -- main loop
 -------------------------------------------------------------------------------
 log("started combo auto", VERSION, "keypress:", type(keypress), "firstDelay", FIRST_DELAY, "between", BETWEEN)
-print("[ComboAuto] v4 running (stop: _G.ComboAutoRunId = \"stop\")")
+print("[ComboAuto] v5 running (stop: _G.ComboAutoRunId = \"stop\")")
 
 local t0 = clock()
 local cur, curAddr = nil, nil
 local seenAt, nextIdx, nextAt, lastPress = 0, 1, 0, nil
 local lastSeq = ""
+local handled = {}            -- RitualGui addresses already answered
+local prevSeq, prevAt, prevDone = nil, -1e9, false
+local DUP_WINDOW = 1.5
 local lastFlush = 0
 
 while stillCurrent() do
@@ -231,11 +234,34 @@ while stillCurrent() do
     if not gui then slowFind() end
 
     if gui and addr(gui) ~= curAddr then
-        cur, curAddr = gui, addr(gui)
-        seenAt, nextIdx, nextAt, lastPress = t, 1, t + FIRST_DELAY, nil
+        local a = addr(gui)
         local p = parts(gui)
-        lastSeq = seqOf(p)
-        log(string.format("%.3f PROMPT keys=%s fill=%s", rel, lastSeq, tostring(fillOf(p))))
+        local seq = seqOf(p)
+        -- v5: the game sometimes puts up a second RitualGui ~0.2 s into the
+        -- same prompt (same keys). Pressing those again sent 2 extra keys, so a
+        -- copy with the same keys within DUP_WINDOW of a fully answered prompt,
+        -- or one we've already handled, is watched but not pressed.
+        local sameAsLast = prevSeq == seq and t - prevAt < DUP_WINDOW
+        local dup = handled[a] or (sameAsLast and prevDone)
+        local resume = (not dup) and sameAsLast and nextIdx > 1 and nextIdx < 99
+        cur, curAddr = gui, a
+        lastSeq = seq
+        if resume then
+            -- copy of a prompt we're half way through: carry on from the next key
+            handled[a] = true
+            log(string.format("%.3f copy of the current prompt keys=%s, continuing at key %d", rel, seq, nextIdx))
+        elseif dup then
+            seenAt, nextAt, lastPress = t, t + FIRST_DELAY, nil
+            nextIdx = 99
+            log(string.format("%.3f duplicate prompt keys=%s (%.2f s after the last one), not pressing", rel, seq,
+                t - prevAt))
+        else
+            seenAt, nextAt, lastPress = t, t + FIRST_DELAY, nil
+            nextIdx = 1
+            handled[a] = true
+            prevSeq, prevAt, prevDone = seq, t, false
+            log(string.format("%.3f PROMPT keys=%s fill=%s", rel, seq, tostring(fillOf(p))))
+        end
         -- what's inside, once per prompt (for the next fix if keys are empty)
         local names = {}
         for i, d in ipairs(desc(gui)) do
@@ -244,7 +270,9 @@ while stillCurrent() do
         end
         log("    contents: " .. (#names > 0 and table.concat(names, " ") or "(GetDescendants returned nothing)"))
     elseif not gui and cur then
-        log(string.format("%.3f prompt closed after %.2f s, %d keys pressed", rel, t - seenAt, nextIdx - 1))
+        if nextIdx < 99 then
+            log(string.format("%.3f prompt closed after %.2f s, %d keys pressed", rel, t - seenAt, nextIdx - 1))
+        end
         cur, curAddr = nil, nil
     end
 
@@ -270,6 +298,7 @@ while stillCurrent() do
             lastPress = { i = nextIdx, letter = k.letter, t = t }
             nextIdx = nextIdx + 1
             nextAt = t + BETWEEN
+            if not ks[nextIdx] then prevDone = true end
         end
     end
 
