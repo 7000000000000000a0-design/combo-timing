@@ -23,7 +23,7 @@
   Stop: _G.ComboAutoRunId = "stop"
 ]]
 
-local VERSION = "v3"
+local VERSION = "v4"
 local G = (type(getgenv) == "function" and getgenv()) or _G
 local RUN_ID = tostring(type(tick) == "function" and tick() or 0) .. "-" .. tostring(math.random(1, 1e9))
 G.ComboAutoRunId = RUN_ID
@@ -160,47 +160,66 @@ local function findGui()
     return nil
 end
 
--- Key1, Key2, ... in order, each { obj, glyph, letter }
-local function readKeys(gui)
-    local keys = child(child(child(gui, "Panel"), "Body"), "Keys")
-    if not keys then return {} end
-    local out = {}
-    for _, k in ipairs(kids(keys)) do
-        local n = tonumber(tostring(get(k, "Name")):match("^Key(%d+)$"))
+-- v4: Matcha's FindFirstChild returns nothing under this BillboardGui (v3's
+-- log: prompt seen, keys empty), but GetDescendants works (the recorder saw
+-- every part). Descendants come depth-first, Key1, Tile, Slot, Flash, Glyph,
+-- Key2, ..., so each Glyph / Tile / Flash belongs to the last KeyN before it.
+local function parts(gui)
+    local p = { keys = {} }
+    local curKey
+    for _, d in ipairs(desc(gui)) do
+        local name = tostring(get(d, "Name"))
+        local n = tonumber(name:match("^Key(%d+)$"))
         if n then
-            local glyph = child(k, "Glyph")
-            local t = glyph and get(glyph, "Text")
-            local letter = type(t) == "string" and t:match("^%s*(%a)%s*$")
-            out[n] = { obj = k, glyph = glyph, letter = letter and letter:upper() or nil }
+            curKey = { obj = d }
+            p.keys[n] = curKey
+        elseif name == "Fill" then
+            p.fill = d
+        elseif curKey and (name == "Glyph" or name == "Tile" or name == "Flash") then
+            curKey[name:lower()] = d
         end
     end
-    return out
+    for _, k in pairs(p.keys) do
+        local t = k.glyph and get(k.glyph, "Text")
+        local letter = type(t) == "string" and t:match("^%s*(%a)%s*$")
+        k.letter = letter and letter:upper() or nil
+        k.rawText = t
+    end
+    return p
 end
 
 local function keyLook(k)
     if not k then return "none" end
-    local tile, flash = child(k.obj, "Tile"), child(k.obj, "Flash")
     return string.format("tile=%s/%s glyph=%s/%s flash=%s",
-        num(get(tile, "BackgroundTransparency")), col(get(tile, "BackgroundColor3")),
+        num(get(k.tile, "BackgroundTransparency")), col(get(k.tile, "BackgroundColor3")),
         num(get(k.glyph, "TextTransparency")), col(get(k.glyph, "TextColor3")),
-        num(get(flash, "BackgroundTransparency")))
+        num(get(k.flash, "BackgroundTransparency")))
 end
-local function fillOf(gui)
-    local fill = child(child(child(gui, "Panel"), "Body"), "Fill")
-    local s = fill and get(fill, "AbsoluteSize")
+local function fillOf(p)
+    local s = p.fill and get(p.fill, "AbsoluteSize")
     local h = s and get(s, "Y")
     return type(h) == "number" and math.floor(h) or "-"
+end
+local function seqOf(p)
+    local seq, n = {}, 0
+    for i in pairs(p.keys) do if i > n then n = i end end
+    for i = 1, n do
+        local k = p.keys[i]
+        seq[i] = k and (k.letter or ("[" .. tostring(k.rawText) .. "]")) or "_"
+    end
+    return table.concat(seq)
 end
 
 -------------------------------------------------------------------------------
 -- main loop
 -------------------------------------------------------------------------------
 log("started combo auto", VERSION, "keypress:", type(keypress), "firstDelay", FIRST_DELAY, "between", BETWEEN)
-print("[ComboAuto] v3 running (stop: _G.ComboAutoRunId = \"stop\")")
+print("[ComboAuto] v4 running (stop: _G.ComboAutoRunId = \"stop\")")
 
 local t0 = clock()
 local cur, curAddr = nil, nil
 local seenAt, nextIdx, nextAt, lastPress = 0, 1, 0, nil
+local lastSeq = ""
 local lastFlush = 0
 
 while stillCurrent() do
@@ -214,27 +233,39 @@ while stillCurrent() do
     if gui and addr(gui) ~= curAddr then
         cur, curAddr = gui, addr(gui)
         seenAt, nextIdx, nextAt, lastPress = t, 1, t + FIRST_DELAY, nil
-        local ks = readKeys(gui)
-        local seq = {}
-        for i = 1, #ks do seq[i] = ks[i].letter or "?" end
-        log(string.format("%.3f PROMPT keys=%s fill=%s", rel, table.concat(seq), tostring(fillOf(gui))))
+        local p = parts(gui)
+        lastSeq = seqOf(p)
+        log(string.format("%.3f PROMPT keys=%s fill=%s", rel, lastSeq, tostring(fillOf(p))))
+        -- what's inside, once per prompt (for the next fix if keys are empty)
+        local names = {}
+        for i, d in ipairs(desc(gui)) do
+            if i > 40 then break end
+            names[#names + 1] = tostring(get(d, "Name")) .. ":" .. tostring(get(d, "ClassName"))
+        end
+        log("    contents: " .. (#names > 0 and table.concat(names, " ") or "(GetDescendants returned nothing)"))
     elseif not gui and cur then
         log(string.format("%.3f prompt closed after %.2f s, %d keys pressed", rel, t - seenAt, nextIdx - 1))
         cur, curAddr = nil, nil
     end
 
     if cur then
-        local ks = readKeys(cur)
+        local p = parts(cur)
+        local ks = p.keys
+        local seq = seqOf(p)
+        if seq ~= lastSeq then
+            lastSeq = seq
+            log(string.format("%.3f   keys now %s", rel, seq))
+        end
         -- how did the last pressed key change? (logged once, ~80 ms later)
         if lastPress and t - lastPress.t > 0.08 and not lastPress.after then
             lastPress.after = true
             log(string.format("%.3f   after %s: %s | fill=%s", rel, lastPress.letter, keyLook(ks[lastPress.i]),
-                tostring(fillOf(cur))))
+                tostring(fillOf(p))))
         end
         local k = ks[nextIdx]
         if k and k.letter and t >= nextAt and robloxFocused() then
             log(string.format("%.3f   press Key%d %s (%.0f ms after prompt) before: %s | fill=%s", rel, nextIdx,
-                k.letter, (t - seenAt) * 1000, keyLook(k), tostring(fillOf(cur))))
+                k.letter, (t - seenAt) * 1000, keyLook(k), tostring(fillOf(p))))
             press(k.letter)
             lastPress = { i = nextIdx, letter = k.letter, t = t }
             nextIdx = nextIdx + 1
