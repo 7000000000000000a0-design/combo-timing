@@ -24,7 +24,7 @@
   Stop: _G.ComboAutoRunId = "stop"
 ]]
 
-local VERSION = "v1"
+local VERSION = "v2"
 local G = (type(getgenv) == "function" and getgenv()) or _G
 local RUN_ID = tostring(type(tick) == "function" and tick() or 0) .. "-" .. tostring(math.random(1, 1e9))
 G.ComboAutoRunId = RUN_ID
@@ -236,6 +236,18 @@ local function visibleGroups()
                 end
             end
         end
+    end
+    -- the game also spells words out one letter per label ("PRESS ANY KEY",
+    -- "CLICK TO CHOOSE"): those rows are horizontal. The key prompt is a
+    -- vertical column, so drop groups whose letters sit on one row or that
+    -- are too long to be a prompt.
+    for pa, g in pairs(groups) do
+        local minY, maxY = math.huge, -math.huge
+        for _, k in ipairs(g.keys) do
+            if k.y < minY then minY = k.y end
+            if k.y > maxY then maxY = k.y end
+        end
+        if #g.keys > 8 or (#g.keys >= 2 and maxY - minY < 8) then groups[pa] = nil end
     end
     for _, g in pairs(groups) do
         table.sort(g.keys, function(p, q)
