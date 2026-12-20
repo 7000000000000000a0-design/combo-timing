@@ -16,9 +16,9 @@
     * if the bar jumps up when a key is taken, the prompt is complete: stop
       ("ZZ" prompts finish on the first Z; a 2nd Z lands in your next prompt)
     * a key still there RETRY after its press is pressed again (max 2 more)
-  v11: after a key vanishes, wait for the bar to drop a step (the game's
-    confirmation) before the next key; X Z prompts failed when Z went in
-    before that. Each prompt's bar trace is logged when it closes.
+  v12: after X the move's blast freezes the bar and keys are ignored; the
+    next key goes in as soon as the bar drains again. Each prompt's bar
+    trace is logged when it closes.
 
   Settings (optional, set before running):
     _G.ComboAuto = { firstDelay = 0.08, between = 0.03, retry = 0.55 }
@@ -27,7 +27,7 @@
   Stop: _G.ComboAutoRunId = "stop"
 ]]
 
-local VERSION = "v11"
+local VERSION = "v12"
 local G = (type(getgenv) == "function" and getgenv()) or _G
 local RUN_ID = tostring(type(tick) == "function" and tick() or 0) .. "-" .. tostring(math.random(1, 1e9))
 G.ComboAutoRunId = RUN_ID
@@ -232,8 +232,10 @@ local tries = {}
 local lastOwnPress = -1e9
 local lastFlush = 0
 local ack, fillTrace, lastFillT = nil, {}, nil
-local ACK_DROP = tonumber(cfg.ackDrop) or 12     -- one-frame bar step that confirms a key
-local ACK_WAIT = tonumber(cfg.ackWait) or 0.6    -- give up waiting for it after this
+local hist = {}
+local DRAIN_LOOK = 0.06   -- compare the bar with this long ago
+local DRAIN_MIN = 2       -- it must have dropped this much (frozen bar jitters by 1)
+local ACK_WAIT = tonumber(cfg.ackWait) or 0.6    -- press anyway after this
 
 while stillCurrent() do
     local t = clock()
@@ -252,7 +254,7 @@ while stillCurrent() do
         local p = parts(gui)
         lastSeq = seqOf(p)
         seenAt, waiting, doneAt, pressCount, blockedLogged, tries = t, nil, nil, 0, false, {}
-        ack, fillTrace, lastFillT = nil, {}, nil
+        ack, fillTrace, lastFillT, hist = nil, {}, nil, {}
         -- if one of our presses went out just now it may land in this prompt:
         -- give the panel time to show that before pressing
         nextAt = math.max(t + FIRST_DELAY, lastOwnPress + 0.3)
@@ -275,11 +277,6 @@ while stillCurrent() do
 
         if waiting then
             local kw = ks[waiting.i]
-            -- the confirming step can come before the key's vanish animation
-            if fillNow and waiting.prevFill and fillNow <= waiting.prevFill - ACK_DROP then
-                waiting.stepped = true
-            end
-            waiting.prevFill = fillNow or waiting.prevFill
             if not (kw and kw.letter) then
                 -- taken; a jump in the bar means the whole prompt is done
                 if waiting.fill and waiting.fill >= 120 and fillNow and fillNow > waiting.fill + FILL_JUMP then
@@ -292,8 +289,8 @@ while stillCurrent() do
                 -- the v10 log every X Z where Z went in while the bar still
                 -- read ~160 failed (closed at 0.69 s, no jump); the one where
                 -- Z went in at 131 worked. So wait for that drop (max ACK_WAIT).
-                if not doneAt and not waiting.stepped then
-                    ack = { since = t, prev = fillNow }
+                if not doneAt then
+                    ack = { since = t }
                 end
                 waiting = nil
                 nextAt = math.max(nextAt, t + BETWEEN)
@@ -319,12 +316,23 @@ while stillCurrent() do
             doneAt = nil
         end
 
+        -- bar history, to tell "draining" from "frozen"
+        if fillNow then
+            hist[#hist + 1] = { t, fillNow }
+            if #hist > 90 then table.remove(hist, 1) end
+        end
         if ack then
-            -- a sudden step down between two frames (the bar also drifts
-            -- down slowly, which must not count)
-            if fillNow and ack.prev and fillNow <= ack.prev - ACK_DROP then
-                log(string.format("%.3f   bar stepped %d -> %d (%.0f ms after the key vanished): next key",
-                    rel, ack.prev, fillNow, (t - ack.since) * 1000))
+            -- v12: from your 12-02 clip, after X the move's blast plays and
+            -- the bar FREEZES (~0.11-0.40 s in); keys pressed then are
+            -- ignored, and the panel closes ~0.3 s after the freeze ends.
+            -- So press the next key as soon as the bar is draining again.
+            local old = nil
+            for j = #hist, 1, -1 do
+                if t - hist[j][1] >= DRAIN_LOOK then old = hist[j][2]; break end
+            end
+            if fillNow and old and fillNow <= old - DRAIN_MIN then
+                log(string.format("%.3f   bar draining (%d -> %d), %.0f ms after the key vanished: next key",
+                    rel, old, fillNow, (t - ack.since) * 1000))
                 ack = nil
             elseif t - ack.since >= ACK_WAIT then
                 log(string.format("%.3f   no bar drop %.0f ms after the key vanished (fill %s), pressing next anyway",
@@ -335,9 +343,9 @@ while stillCurrent() do
             end
         end
         -- bar trace for this prompt (logged when it closes)
-        if fillNow and fillNow ~= lastFillT then
+        if fillNow and (not lastFillT or math.abs(fillNow - lastFillT) >= 3) then
             lastFillT = fillNow
-            if #fillTrace < 60 then
+            if #fillTrace < 120 then
                 fillTrace[#fillTrace + 1] = string.format("%d:%d", math.floor((t - seenAt) * 1000), fillNow)
             end
         end
