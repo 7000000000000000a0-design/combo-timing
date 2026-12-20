@@ -21,13 +21,13 @@
     trace is logged when it closes.
 
   Settings (optional, set before running):
-    _G.ComboAuto = { firstDelay = 0.08, between = 0.03, retry = 0.55 }
+    _G.ComboAuto = { firstDelay = 0.25, between = 0.03, retry = 0.55 }
 
   Log:  <matcha workspace>/combo_auto_log.txt
   Stop: _G.ComboAutoRunId = "stop"
 ]]
 
-local VERSION = "v12"
+local VERSION = "v13"
 local G = (type(getgenv) == "function" and getgenv()) or _G
 local RUN_ID = tostring(type(tick) == "function" and tick() or 0) .. "-" .. tostring(math.random(1, 1e9))
 G.ComboAutoRunId = RUN_ID
@@ -35,7 +35,10 @@ _G.ComboAutoRunId = RUN_ID
 local function stillCurrent() return G.ComboAutoRunId == RUN_ID and _G.ComboAutoRunId == RUN_ID end
 
 local cfg = (type(_G.ComboAuto) == "table" and _G.ComboAuto) or {}
-local FIRST_DELAY = tonumber(cfg.firstDelay) or 0.08
+-- v13: wait before the FIRST key. At 80 ms the game sometimes rejects it
+-- (bar freezes, blast, you fall over, prompt lost). This goes up 50 ms each
+-- time that happens (max 0.6 s) and is remembered while Roblox stays open.
+local FIRST_DELAY = tonumber(cfg.firstDelay) or tonumber(G.ComboAutoFirstDelay) or 0.25
 local BETWEEN = tonumber(cfg.between) or 0.03
 local HOLD = 0.03
 local RETRY = tonumber(cfg.retry) or 0.55
@@ -233,6 +236,7 @@ local lastOwnPress = -1e9
 local lastFlush = 0
 local ack, fillTrace, lastFillT = nil, {}, nil
 local hist = {}
+local firstPressT, freezeChecked = nil, true
 local DRAIN_LOOK = 0.06   -- compare the bar with this long ago
 local DRAIN_MIN = 2       -- it must have dropped this much (frozen bar jitters by 1)
 local ACK_WAIT = tonumber(cfg.ackWait) or 0.6    -- press anyway after this
@@ -255,6 +259,7 @@ while stillCurrent() do
         lastSeq = seqOf(p)
         seenAt, waiting, doneAt, pressCount, blockedLogged, tries = t, nil, nil, 0, false, {}
         ack, fillTrace, lastFillT, hist = nil, {}, nil, {}
+        firstPressT, freezeChecked = nil, true
         -- if one of our presses went out just now it may land in this prompt:
         -- give the panel time to show that before pressing
         nextAt = math.max(t + FIRST_DELAY, lastOwnPress + 0.3)
@@ -350,6 +355,24 @@ while stillCurrent() do
             end
         end
 
+        -- did the game take the first key? A frozen bar 40-200 ms after it = no
+        if firstPressT and not freezeChecked and t - firstPressT >= 0.2 then
+            freezeChecked = true
+            local old = nil
+            for j = 1, #hist do
+                if hist[j][1] >= firstPressT + 0.04 then old = hist[j][2]; break end
+            end
+            if old and fillNow and math.abs(old - fillNow) < 2 then
+                local before = FIRST_DELAY
+                FIRST_DELAY = math.min(0.6, FIRST_DELAY + 0.05)
+                G.ComboAutoFirstDelay = FIRST_DELAY
+                log(string.format("%.3f   bar froze after the first key (%d -> %d): the game rejected it. First key delay %.0f -> %.0f ms",
+                    rel, old, fillNow, before * 1000, FIRST_DELAY * 1000))
+            else
+                log(string.format("%.3f   first key taken (bar %s -> %s)", rel, tostring(old), tostring(fillNow)))
+            end
+        end
+
         if not waiting and not doneAt and not ack and t >= nextAt then
             local i, k = nil, nil
             for j = 1, 8 do
@@ -362,7 +385,8 @@ while stillCurrent() do
                     press(k.letter)
                     lastOwnPress = t
                     pressCount = pressCount + 1
-                    waiting = { i = i, letter = k.letter, t = t, fill = fillNow, prevFill = fillNow }
+                    if pressCount == 1 then firstPressT, freezeChecked = t, false end
+                    waiting = { i = i, letter = k.letter, t = t, fill = fillNow }
                 elseif not blockedLogged then
                     blockedLogged = true
                     log(string.format("%.3f   Roblox isn't the focused window, can't press %s", rel, k.letter))
