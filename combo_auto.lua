@@ -16,6 +16,9 @@
     * if the bar jumps up when a key is taken, the prompt is complete: stop
       ("ZZ" prompts finish on the first Z; a 2nd Z lands in your next prompt)
     * a key still there RETRY after its press is pressed again (max 2 more)
+  v11: after a key vanishes, wait for the bar to drop a step (the game's
+    confirmation) before the next key; X Z prompts failed when Z went in
+    before that. Each prompt's bar trace is logged when it closes.
 
   Settings (optional, set before running):
     _G.ComboAuto = { firstDelay = 0.08, between = 0.03, retry = 0.55 }
@@ -24,7 +27,7 @@
   Stop: _G.ComboAutoRunId = "stop"
 ]]
 
-local VERSION = "v10"
+local VERSION = "v11"
 local G = (type(getgenv) == "function" and getgenv()) or _G
 local RUN_ID = tostring(type(tick) == "function" and tick() or 0) .. "-" .. tostring(math.random(1, 1e9))
 G.ComboAutoRunId = RUN_ID
@@ -228,6 +231,9 @@ local waiting, doneAt, pressCount, blockedLogged = nil, nil, 0, false
 local tries = {}
 local lastOwnPress = -1e9
 local lastFlush = 0
+local ack, fillTrace, lastFillT = nil, {}, nil
+local ACK_DROP = tonumber(cfg.ackDrop) or 12     -- one-frame bar step that confirms a key
+local ACK_WAIT = tonumber(cfg.ackWait) or 0.6    -- give up waiting for it after this
 
 while stillCurrent() do
     local t = clock()
@@ -239,18 +245,21 @@ while stillCurrent() do
 
     if gui and addr(gui) ~= curAddr then
         if cur then
-            log(string.format("%.3f   (replaced by a new prompt after %.2f s, %d presses)", rel, t - seenAt, pressCount))
+            log(string.format("%.3f   (replaced by a new prompt after %.2f s, %d presses) bar ms:fill %s", rel,
+                t - seenAt, pressCount, table.concat(fillTrace, " ")))
         end
         cur, curAddr = gui, addr(gui)
         local p = parts(gui)
         lastSeq = seqOf(p)
         seenAt, waiting, doneAt, pressCount, blockedLogged, tries = t, nil, nil, 0, false, {}
+        ack, fillTrace, lastFillT = nil, {}, nil
         -- if one of our presses went out just now it may land in this prompt:
         -- give the panel time to show that before pressing
         nextAt = math.max(t + FIRST_DELAY, lastOwnPress + 0.3)
         log(string.format("%.3f PROMPT keys=%s fill=%s", rel, lastSeq, tostring(fillOf(p))))
     elseif not gui and cur then
-        log(string.format("%.3f prompt closed after %.2f s, %d presses", rel, t - seenAt, pressCount))
+        log(string.format("%.3f prompt closed after %.2f s, %d presses | bar ms:fill %s", rel, t - seenAt, pressCount,
+            table.concat(fillTrace, " ")))
         cur, curAddr = nil, nil
     end
 
@@ -266,12 +275,25 @@ while stillCurrent() do
 
         if waiting then
             local kw = ks[waiting.i]
+            -- the confirming step can come before the key's vanish animation
+            if fillNow and waiting.prevFill and fillNow <= waiting.prevFill - ACK_DROP then
+                waiting.stepped = true
+            end
+            waiting.prevFill = fillNow or waiting.prevFill
             if not (kw and kw.letter) then
                 -- taken; a jump in the bar means the whole prompt is done
                 if waiting.fill and waiting.fill >= 120 and fillNow and fillNow > waiting.fill + FILL_JUMP then
                     doneAt = t
                     log(string.format("%.3f   bar jumped %d -> %d after %s: prompt complete, not pressing the rest",
                         rel, waiting.fill, fillNow, waiting.letter))
+                end
+                -- v11: the key vanishing is only the animation. The game's
+                -- confirmation is the bar dropping a step (~160 -> ~131). In
+                -- the v10 log every X Z where Z went in while the bar still
+                -- read ~160 failed (closed at 0.69 s, no jump); the one where
+                -- Z went in at 131 worked. So wait for that drop (max ACK_WAIT).
+                if not doneAt and not waiting.stepped then
+                    ack = { since = t, prev = fillNow }
                 end
                 waiting = nil
                 nextAt = math.max(nextAt, t + BETWEEN)
@@ -297,7 +319,30 @@ while stillCurrent() do
             doneAt = nil
         end
 
-        if not waiting and not doneAt and t >= nextAt then
+        if ack then
+            -- a sudden step down between two frames (the bar also drifts
+            -- down slowly, which must not count)
+            if fillNow and ack.prev and fillNow <= ack.prev - ACK_DROP then
+                log(string.format("%.3f   bar stepped %d -> %d (%.0f ms after the key vanished): next key",
+                    rel, ack.prev, fillNow, (t - ack.since) * 1000))
+                ack = nil
+            elseif t - ack.since >= ACK_WAIT then
+                log(string.format("%.3f   no bar drop %.0f ms after the key vanished (fill %s), pressing next anyway",
+                    rel, (t - ack.since) * 1000, tostring(fillNow)))
+                ack = nil
+            else
+                ack.prev = fillNow or ack.prev
+            end
+        end
+        -- bar trace for this prompt (logged when it closes)
+        if fillNow and fillNow ~= lastFillT then
+            lastFillT = fillNow
+            if #fillTrace < 60 then
+                fillTrace[#fillTrace + 1] = string.format("%d:%d", math.floor((t - seenAt) * 1000), fillNow)
+            end
+        end
+
+        if not waiting and not doneAt and not ack and t >= nextAt then
             local i, k = nil, nil
             for j = 1, 8 do
                 if ks[j] and ks[j].letter then i, k = j, ks[j]; break end
@@ -309,7 +354,7 @@ while stillCurrent() do
                     press(k.letter)
                     lastOwnPress = t
                     pressCount = pressCount + 1
-                    waiting = { i = i, letter = k.letter, t = t, fill = fillNow }
+                    waiting = { i = i, letter = k.letter, t = t, fill = fillNow, prevFill = fillNow }
                 elseif not blockedLogged then
                     blockedLogged = true
                     log(string.format("%.3f   Roblox isn't the focused window, can't press %s", rel, k.letter))
