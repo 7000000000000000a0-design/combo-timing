@@ -11,6 +11,7 @@
   v10 rules (learned from the logs):
     * RitualGui is looked up every frame; every new one is a new prompt
       (the "copies" v5-v9 skipped were your next cast arriving early)
+    * Key1 (your cast key) is cleared by the game; start from Key2
     * press the FIRST key still on the panel, then wait for it to vanish
       before the next one, so a key the game already took is never repeated
     * if the bar jumps up when a key is taken, the prompt is complete: stop
@@ -27,7 +28,7 @@
   Stop: _G.ComboAutoRunId = "stop"
 ]]
 
-local VERSION = "v13"
+local VERSION = "v14"
 local G = (type(getgenv) == "function" and getgenv()) or _G
 local RUN_ID = tostring(type(tick) == "function" and tick() or 0) .. "-" .. tostring(math.random(1, 1e9))
 G.ComboAutoRunId = RUN_ID
@@ -35,10 +36,12 @@ _G.ComboAutoRunId = RUN_ID
 local function stillCurrent() return G.ComboAutoRunId == RUN_ID and _G.ComboAutoRunId == RUN_ID end
 
 local cfg = (type(_G.ComboAuto) == "table" and _G.ComboAuto) or {}
--- v13: wait before the FIRST key. At 80 ms the game sometimes rejects it
--- (bar freezes, blast, you fall over, prompt lost). This goes up 50 ms each
--- time that happens (max 0.6 s) and is remembered while Roblox stays open.
-local FIRST_DELAY = tonumber(cfg.firstDelay) or tonumber(G.ComboAutoFirstDelay) or 0.25
+-- v14: Key1 is the key you cast with; the game clears it by itself ~0.23 s
+-- in. Pressing it again is an extra cast and gets rejected (bar freezes,
+-- blast, you fall over). So Key1 is never pressed unless it's still there
+-- after KEY1_WAIT, and Key2 goes in the moment Key1 is cleared.
+local FIRST_DELAY = tonumber(cfg.firstDelay) or 0
+local KEY1_WAIT = tonumber(cfg.key1Wait) or 0.6
 local BETWEEN = tonumber(cfg.between) or 0.03
 local HOLD = 0.03
 local RETRY = tonumber(cfg.retry) or 0.55
@@ -262,7 +265,7 @@ while stillCurrent() do
         firstPressT, freezeChecked = nil, true
         -- if one of our presses went out just now it may land in this prompt:
         -- give the panel time to show that before pressing
-        nextAt = math.max(t + FIRST_DELAY, lastOwnPress + 0.3)
+        nextAt = math.max(t + FIRST_DELAY, lastOwnPress + 0.15)
         log(string.format("%.3f PROMPT keys=%s fill=%s", rel, lastSeq, tostring(fillOf(p))))
     elseif not gui and cur then
         log(string.format("%.3f prompt closed after %.2f s, %d presses | bar ms:fill %s", rel, t - seenAt, pressCount,
@@ -363,13 +366,7 @@ while stillCurrent() do
                 if hist[j][1] >= firstPressT + 0.04 then old = hist[j][2]; break end
             end
             if old and fillNow and math.abs(old - fillNow) < 2 then
-                local before = FIRST_DELAY
-                FIRST_DELAY = math.min(0.6, FIRST_DELAY + 0.05)
-                G.ComboAutoFirstDelay = FIRST_DELAY
-                log(string.format("%.3f   bar froze after the first key (%d -> %d): the game rejected it. First key delay %.0f -> %.0f ms",
-                    rel, old, fillNow, before * 1000, FIRST_DELAY * 1000))
-            else
-                log(string.format("%.3f   first key taken (bar %s -> %s)", rel, tostring(old), tostring(fillNow)))
+                log(string.format("%.3f   bar froze after our first press (%d -> %d): the game rejected it", rel, old, fillNow))
             end
         end
 
@@ -377,6 +374,9 @@ while stillCurrent() do
             local i, k = nil, nil
             for j = 1, 8 do
                 if ks[j] and ks[j].letter then i, k = j, ks[j]; break end
+            end
+            if k and i == 1 and t - seenAt < KEY1_WAIT then
+                k = nil   -- the game clears Key1 itself
             end
             if k then
                 if robloxFocused() then
