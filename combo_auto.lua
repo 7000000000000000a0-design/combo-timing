@@ -1,30 +1,30 @@
 --[[
-  Ritual key prompt auto presser v3 (Matcha, external / no hooks)
+  Ritual key prompt auto presser (Matcha, external / no hooks)
 
-  From your recordings, the key prompt is:
+  The key prompt (from your recordings):
     PlayerGui ... RitualGui (BillboardGui)
       Panel (CanvasGroup) > Body
         Fill            the draining time bar
         Keys > Key1, Key2, ...  each with Glyph (TextLabel, the letter)
-  It only lives ~1.5 s, so this script looks for RitualGui EVERY frame (a
-  cheap lookup once it knows where RitualGui gets parented) and presses the
-  Glyph letters in order Key1, Key2, ... as soon as each key exists.
+  A key vanishes from the panel once the game has taken it.
 
-  Every press is logged together with how the key looked before and after
-  (tile / glyph / flash transparency and colour), so the next log shows
-  exactly how the game marks a key as done.
+  v10 rules (learned from the logs):
+    * RitualGui is looked up every frame; every new one is a new prompt
+      (the "copies" v5-v9 skipped were your next cast arriving early)
+    * press the FIRST key still on the panel, then wait for it to vanish
+      before the next one, so a key the game already took is never repeated
+    * if the bar jumps up when a key is taken, the prompt is complete: stop
+      ("ZZ" prompts finish on the first Z; a 2nd Z lands in your next prompt)
+    * a key still there RETRY after its press is pressed again (max 2 more)
 
   Settings (optional, set before running):
-    _G.ComboAuto = { firstDelay = 0.08, between = 0.10, retry = 0.55 }
-      firstDelay: wait after the prompt appears before the first key
-      between:    wait between keys
-      retry:      press a key again if it's still on the panel this long after
+    _G.ComboAuto = { firstDelay = 0.08, between = 0.03, retry = 0.55 }
 
   Log:  <matcha workspace>/combo_auto_log.txt
   Stop: _G.ComboAutoRunId = "stop"
 ]]
 
-local VERSION = "v8"
+local VERSION = "v10"
 local G = (type(getgenv) == "function" and getgenv()) or _G
 local RUN_ID = tostring(type(tick) == "function" and tick() or 0) .. "-" .. tostring(math.random(1, 1e9))
 G.ComboAutoRunId = RUN_ID
@@ -33,8 +33,11 @@ local function stillCurrent() return G.ComboAutoRunId == RUN_ID and _G.ComboAuto
 
 local cfg = (type(_G.ComboAuto) == "table" and _G.ComboAuto) or {}
 local FIRST_DELAY = tonumber(cfg.firstDelay) or 0.08
-local BETWEEN = tonumber(cfg.between) or 0.10
+local BETWEEN = tonumber(cfg.between) or 0.03
 local HOLD = 0.03
+local RETRY = tonumber(cfg.retry) or 0.55
+local MAX_RETRIES = 2
+local FILL_JUMP = 12          -- bar rising this much as a key is taken = prompt done
 local GUI_NAME = "RitualGui"
 local SCAN_CHUNK = 500
 
@@ -214,23 +217,16 @@ end
 -------------------------------------------------------------------------------
 -- main loop
 -------------------------------------------------------------------------------
-log("started combo auto", VERSION, "keypress:", type(keypress), "firstDelay", FIRST_DELAY, "between", BETWEEN)
-print("[ComboAuto] v8 running (stop: _G.ComboAutoRunId = \"stop\")")
+log("started combo auto", VERSION, "keypress:", type(keypress), "firstDelay", FIRST_DELAY, "between", BETWEEN,
+    "retry", RETRY)
+print("[ComboAuto] " .. VERSION .. " running (stop: _G.ComboAutoRunId = \"stop\")")
 
 local t0 = clock()
 local cur, curAddr = nil, nil
-local seenAt, nextIdx, nextAt, lastPress = 0, 1, 0, nil
-local lastSeq = ""
-local handled = {}            -- RitualGui addresses already answered
-local prevSeq, prevAt, prevDone, prevGui = nil, -1e9, false, nil
-local DUP_WINDOW = 1.5
-local pressedAt, tries = {}, {}   -- per key index of the current prompt
-local RETRY = tonumber(cfg.retry) or 0.55
-local MAX_RETRIES = 2
-local waiting, doneAt, dupAt = nil, nil, nil   -- doneAt unused, kept nil
+local seenAt, nextAt, lastSeq = 0, 0, ""
+local waiting, doneAt, pressCount, blockedLogged = nil, nil, 0, false
+local tries = {}
 local lastOwnPress = -1e9
-local REBUILD_WINDOW = 0.35   -- new RitualGui this soon after our press = rebuild
-local DUP_GRACE = 0.9         -- an ignored copy still up with keys after this was real
 local lastFlush = 0
 
 while stillCurrent() do
@@ -242,53 +238,19 @@ while stillCurrent() do
     if not gui then slowFind() end
 
     if gui and addr(gui) ~= curAddr then
-        local a = addr(gui)
+        if cur then
+            log(string.format("%.3f   (replaced by a new prompt after %.2f s, %d presses)", rel, t - seenAt, pressCount))
+        end
+        cur, curAddr = gui, addr(gui)
         local p = parts(gui)
-        local seq = seqOf(p)
-        -- The game sometimes puts up a second RitualGui ~0.2 s into the same
-        -- prompt, WHILE the first is still up (v4 pressed it again: 2 extra
-        -- keys). v5 skipped anything within 1.5 s, which also skipped real
-        -- prompts that came 0.5 s after the last one closed. v6: it's only a
-        -- copy if the previous prompt's RitualGui is still there.
-        -- v8: the game also rebuilds the RitualGui (new one, bar at 0) within
-        -- ~0.2 s of one of OUR presses; count that as the same prompt too.
-        local prevAlive = prevGui ~= nil and get(prevGui, "Parent") ~= nil
-        local rebuilt = prevSeq == seq and t - lastOwnPress < REBUILD_WINDOW
-        local sameAsLast = prevSeq == seq and ((prevAlive and t - prevAt < DUP_WINDOW) or rebuilt)
-        local dup = handled[a] or (sameAsLast and prevDone)
-        local resume = (not dup) and sameAsLast and nextIdx > 1 and nextIdx < 99
-        cur, curAddr = gui, a
-        lastSeq = seq
-        if resume then
-            -- copy of a prompt we're half way through: carry on from the next key
-            handled[a] = true
-            waiting = nil
-            log(string.format("%.3f copy of the current prompt keys=%s, continuing at key %d", rel, seq, nextIdx))
-        elseif dup then
-            seenAt, nextAt, lastPress = t, t + FIRST_DELAY, nil
-            pressedAt, tries, waiting = {}, {}, nil
-            nextIdx, dupAt = 99, t
-            log(string.format("%.3f duplicate prompt keys=%s (%.2f s after the last one), not pressing", rel, seq,
-                t - prevAt))
-        else
-            seenAt, nextAt, lastPress = t, t + FIRST_DELAY, nil
-            pressedAt, tries, waiting, doneAt = {}, {}, nil, nil
-            nextIdx = 1
-            handled[a] = true
-            prevSeq, prevAt, prevDone, prevGui = seq, t, false, gui
-            log(string.format("%.3f PROMPT keys=%s fill=%s", rel, seq, tostring(fillOf(p))))
-        end
-        -- what's inside, once per prompt (for the next fix if keys are empty)
-        local names = {}
-        for i, d in ipairs(desc(gui)) do
-            if i > 40 then break end
-            names[#names + 1] = tostring(get(d, "Name")) .. ":" .. tostring(get(d, "ClassName"))
-        end
-        log("    contents: " .. (#names > 0 and table.concat(names, " ") or "(GetDescendants returned nothing)"))
+        lastSeq = seqOf(p)
+        seenAt, waiting, doneAt, pressCount, blockedLogged, tries = t, nil, nil, 0, false, {}
+        -- if one of our presses went out just now it may land in this prompt:
+        -- give the panel time to show that before pressing
+        nextAt = math.max(t + FIRST_DELAY, lastOwnPress + 0.3)
+        log(string.format("%.3f PROMPT keys=%s fill=%s", rel, lastSeq, tostring(fillOf(p))))
     elseif not gui and cur then
-        if nextIdx < 99 then
-            log(string.format("%.3f prompt closed after %.2f s, %d keys pressed", rel, t - seenAt, nextIdx - 1))
-        end
+        log(string.format("%.3f prompt closed after %.2f s, %d presses", rel, t - seenAt, pressCount))
         cur, curAddr = nil, nil
     end
 
@@ -301,48 +263,58 @@ while stillCurrent() do
             log(string.format("%.3f   keys now %s", rel, seq))
         end
         local fillNow = tonumber(fillOf(p))
-        -- v8: one key at a time. After a press, wait until the game takes it
-        -- (the key disappears from the panel, ~0.25 s) before the next one,
-        -- so a key the game already counted is never pressed again. (v7 sent
-        -- the 2nd Z of a "ZZ" prompt the 1st Z had already finished; that
-        -- extra Z started a new ritual, which it answered, over and over.)
+
         if waiting then
             local kw = ks[waiting.i]
             if not (kw and kw.letter) then
-                waiting = nil                    -- taken
-                nextAt = math.max(nextAt, t + 0.03)
+                -- taken; a jump in the bar means the whole prompt is done
+                if waiting.fill and waiting.fill >= 120 and fillNow and fillNow > waiting.fill + FILL_JUMP then
+                    doneAt = t
+                    log(string.format("%.3f   bar jumped %d -> %d after %s: prompt complete, not pressing the rest",
+                        rel, waiting.fill, fillNow, waiting.letter))
+                end
+                waiting = nil
+                nextAt = math.max(nextAt, t + BETWEEN)
             elseif t - waiting.t >= RETRY and (tries[waiting.i] or 0) < MAX_RETRIES and robloxFocused() then
                 tries[waiting.i] = (tries[waiting.i] or 0) + 1
                 log(string.format("%.3f   Key%d %s still there %.0f ms after its press, pressing again (retry %d) | fill=%s",
                     rel, waiting.i, kw.letter, (t - waiting.t) * 1000, tries[waiting.i], tostring(fillNow)))
                 press(kw.letter)
                 lastOwnPress = t
+                pressCount = pressCount + 1
                 waiting.t, waiting.fill = t, fillNow
             end
         end
-        -- an ignored copy that's still up with keys after DUP_GRACE was real
-        if nextIdx == 99 and dupAt and t - dupAt > DUP_GRACE then
-            local k1 = nil
-            for i = 1, 8 do if ks[i] and ks[i].letter then k1 = i; break end end
-            if k1 then
-                log(string.format("%.3f   ignored prompt %s still up after %.1f s, answering it", rel, seq, t - dupAt))
-                nextIdx, nextAt, pressedAt, tries, waiting, doneAt = k1, t, {}, {}, nil, nil
-                handled[curAddr] = true
+
+        -- "complete" but a key is still there 0.5 s later: the bar fooled us
+        if doneAt and t - doneAt > 0.5 then
+            for i = 1, 8 do
+                if ks[i] and ks[i].letter then
+                    log(string.format("%.3f   prompt still wants %s, carrying on", rel, seq))
+                    break
+                end
             end
-            dupAt = nil
+            doneAt = nil
         end
-        local k = ks[nextIdx]
-        if nextIdx < 99 and not waiting and not doneAt and k and k.letter and t >= nextAt and robloxFocused() then
-            log(string.format("%.3f   press Key%d %s (%.0f ms after prompt) | fill=%s", rel, nextIdx,
-                k.letter, (t - seenAt) * 1000, tostring(fillNow)))
-            press(k.letter)
-            lastOwnPress = t
-            lastPress = { i = nextIdx, letter = k.letter, t = t }
-            pressedAt[nextIdx] = t
-            waiting = { i = nextIdx, letter = k.letter, t = t, fill = fillNow }
-            nextIdx = nextIdx + 1
-            nextAt = t + BETWEEN
-            if not ks[nextIdx] then prevDone = true end
+
+        if not waiting and not doneAt and t >= nextAt then
+            local i, k = nil, nil
+            for j = 1, 8 do
+                if ks[j] and ks[j].letter then i, k = j, ks[j]; break end
+            end
+            if k then
+                if robloxFocused() then
+                    log(string.format("%.3f   press Key%d %s (%.0f ms after prompt) | fill=%s", rel, i, k.letter,
+                        (t - seenAt) * 1000, tostring(fillNow)))
+                    press(k.letter)
+                    lastOwnPress = t
+                    pressCount = pressCount + 1
+                    waiting = { i = i, letter = k.letter, t = t, fill = fillNow }
+                elseif not blockedLogged then
+                    blockedLogged = true
+                    log(string.format("%.3f   Roblox isn't the focused window, can't press %s", rel, k.letter))
+                end
+            end
         end
     end
 
